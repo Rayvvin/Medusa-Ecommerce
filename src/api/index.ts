@@ -6,6 +6,7 @@ import { getConfigFile } from "medusa-core-utils";
 import { authenticateAdminOrSupabase } from "./middlewares/logged-in-user";
 import { attachStoreRoutes } from "./routes/store";
 import { attachAdminRoutes } from "./routes/admin";
+import ukCheckoutRoutes from "./routes/store/uk-checkout";
 import OtpService from "../services/otp-service";
 
 export default (rootDirectory: string): Router | Router[] => {
@@ -103,10 +104,11 @@ export default (rootDirectory: string): Router | Router[] => {
     next();
   });
 
-  // Rate limit public onboarding & OTP endpoints
+  // Rate limit public onboarding, OTP & UK checkout endpoints
   router.use("/admin/vendor/onboarding", rateLimit("vendor_onboarding", 25, 15 * 60 * 1000));
   router.use("/admin/vendor/otp", rateLimit("vendor_otp", 15, 15 * 60 * 1000));
   router.use("/admin/users/password-reset-otp", rateLimit("password_reset_otp", 12, 15 * 60 * 1000));
+  router.use("/store/uk-checkout", rateLimit("store_uk_checkout", 30, 15 * 60 * 1000));
 
   router.use(
     "/store",
@@ -313,6 +315,7 @@ export default (rootDirectory: string): Router | Router[] => {
   router.use("/admin", adminRouter);
 
   attachStoreRoutes(storeRouter);
+  ukCheckoutRoutes(storeRouter);
   attachAdminRoutes(adminRouter);
 
   return router;
