@@ -5,6 +5,8 @@ import { CreateUserInput as MedusaCreateUserInput } from "@medusajs/medusa/dist/
 import StoreRepository from "../repositories/store";
 import WalletRepository from "../repositories/wallet";
 
+const RAYVVIN_DEFAULT_SALES_CHANNEL_ID = "sc_01JKTTMNQDSX3CY2T57GCZTCQM";
+
 type CreateUserInput = {
   store_id?: string;
 } & MedusaCreateUserInput;
@@ -31,17 +33,24 @@ class UserService extends MedusaUserService {
   async create(user: CreateUserInput, password: string): Promise<User> {
     if (!user.store_id) {
       const storeRepo = this.manager_.withRepository(this.storeRepository_);
-      let newStore = storeRepo.create();
+      const storeName =
+        ((user.metadata as any)?.businessName ||
+          (user.metadata as any)?.store_name ||
+          (user.first_name ? `${user.first_name}'s Shop` : "Rayvvin UK Shop")) as string;
+      let newStore = storeRepo.create({
+        name: storeName,
+        default_currency_code: "gbp",
+        default_sales_channel_id: RAYVVIN_DEFAULT_SALES_CHANNEL_ID,
+        metadata: {
+          country_code: "gb",
+          ...(user.metadata || {}),
+        },
+      });
       newStore = await storeRepo.save(newStore);
       user.store_id = newStore.id;
     }
 
     const newUser = await super.create(user, password);
-
-    // // Create a wallet for the new user
-    // const walletRepo = this.manager_.withRepository(this.walletRepository_);
-    // await walletRepo.createWallet(newUser.id);
-
     return newUser;
   }
 }

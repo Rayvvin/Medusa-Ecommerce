@@ -152,7 +152,7 @@ const plugins = [
         smtpHost: process.env.SMTP_HOST,
         smtpPort: process.env.SMTP_PORT,
         smtpUser: process.env.SMTP_USER,
-        smtpPassword: process.env.SMTP_PORT,
+        smtpPassword: process.env.SMTP_PASS,
     }
   },
 ];
@@ -179,6 +179,12 @@ const projectConfig = {
   store_cors: STORE_CORS,
   database_url: DATABASE_URL,
   admin_cors: ADMIN_CORS,
+  database_extra: {
+    ssl: { rejectUnauthorized: false },
+    max: 5,             // Healthy balance to avoid both Supabase session limits and TypeORM connection starvation
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000,
+  },
   // Uncomment the following lines to enable REDIS
   // redis_url: REDIS_URL
 };

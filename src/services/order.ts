@@ -27,29 +27,36 @@ class OrderService extends MedusaOrderService {
     }
   }
 
-  async retrieve(orderId: string, config?: FindConfig<Order>): Promise<Order> {
-    // console.log(
-    //   "OrderService retrieve called with orderId:",
-    //   orderId,
-    //   "and config:",
-    //   config
-    // );
+  private isPlatformAdmin(): boolean {
+    if (!this.loggedInUser_) return false;
+    return (
+      String(this.loggedInUser_.role || "").toLowerCase() === "admin" ||
+      Boolean((this.loggedInUser_.metadata as any)?.is_super_admin)
+    );
+  }
+
+  async retrieve(orderId: string, config: FindConfig<Order> = {}): Promise<Order> {
+    const nextConfig: FindConfig<Order> = {
+      ...config,
+      relations: [...(config?.relations || [])],
+      select: config?.select ? [...config.select] : undefined,
+    };
 
     if (this.loggedInUser_) {
-      if (config.relations.includes("fulfillments")) {
-        // console.log("Config relations include fulfillments");
-        // config.select = [...(config.select || []), "store_id", "region_id"];
-        config.relations.push("store");
-        // config.select.push("store_id");
+      if (nextConfig.relations.includes("fulfillments")) {
+        if (!nextConfig.relations.includes("store")) nextConfig.relations.push("store");
       } else {
-        config.relations = [...(config.relations || []), "store", "region"];
-        config.select = [...(config.select || []), "store_id", "region_id"];
+        if (!nextConfig.relations.includes("store")) nextConfig.relations.push("store");
+        if (!nextConfig.relations.includes("region")) nextConfig.relations.push("region");
+        if (nextConfig.select) {
+          if (!nextConfig.select.includes("store_id" as any)) nextConfig.select.push("store_id" as any);
+          if (!nextConfig.select.includes("region_id" as any)) nextConfig.select.push("region_id" as any);
+        }
       }
     }
 
-    let order = await super.retrieve(orderId, config);
+    let order = await super.retrieve(orderId, nextConfig);
 
-    // Only set store_id if it's not already present and order.store.id exists
     if (
       (order.store_id === null || order.store_id === undefined) &&
       this.loggedInUser_ &&
@@ -61,20 +68,19 @@ class OrderService extends MedusaOrderService {
     }
 
     if (
+      !this.isPlatformAdmin() &&
       this.loggedInUser_ &&
       this.loggedInUser_?.store_id &&
       (!order.store_id || order.store_id !== this.loggedInUser_.store_id)
     ) {
-      // Check if any of the order items belong to the user's store
       const hasStoreProduct = order.items?.some(
-        (item) => item.variant.product?.store_id === this.loggedInUser_.store_id
+        (item) => item.variant?.product?.store_id === this.loggedInUser_.store_id
       );
 
       if (hasStoreProduct) {
         return order;
       }
 
-      // Throw error if you don't want an order to be accessible to other stores
       throw new Error("Order does not exist in store.");
     }
 
@@ -83,43 +89,40 @@ class OrderService extends MedusaOrderService {
 
   async list(
     selector: Selector<Order>,
-    config?: FindConfig<Order>
+    config: FindConfig<Order> = {}
   ): Promise<Order[]> {
-    // Your existing logic for listing orders
-    if (this.loggedInUser_ && this.loggedInUser_.store_id) {
+    if (this.loggedInUser_ && this.loggedInUser_.store_id && !this.isPlatformAdmin()) {
       selector["store_id"] = this.loggedInUser_.store_id;
     }
 
-    console.log("selector", selector);
-    console.log("config", config);
+    const nextConfig: FindConfig<Order> = {
+      ...config,
+      relations: Array.from(new Set([...(config?.relations || []), "children", "parent", "store"])),
+    };
+    if (nextConfig.select && !nextConfig.select.includes("store_id" as any)) {
+      nextConfig.select = [...nextConfig.select, "store_id" as any];
+    }
 
-    config.select = config.select ?? [];
-    config.select.push("store_id");
-
-    config.relations = config.relations ?? [];
-    config.relations.push("children", "parent", "store");
-
-    return await super.list(selector, config);
+    return await super.list(selector, nextConfig);
   }
 
   async listAndCount(
     selector: Selector<Order>,
-    config?: FindConfig<Order>
+    config: FindConfig<Order> = {}
   ): Promise<[Order[], number]> {
-    // Your existing logic for listing orders
-    if (this.loggedInUser_ && this.loggedInUser_.store_id) {
+    if (this.loggedInUser_ && this.loggedInUser_.store_id && !this.isPlatformAdmin()) {
       selector["store_id"] = this.loggedInUser_.store_id;
     }
 
-    console.log("listAndCount selector", selector);
-    console.log("listAndCount config", config);
+    const nextConfig: FindConfig<Order> = {
+      ...config,
+      relations: Array.from(new Set([...(config?.relations || []), "children", "parent", "store"])),
+    };
+    if (nextConfig.select && !nextConfig.select.includes("store_id" as any)) {
+      nextConfig.select = [...nextConfig.select, "store_id" as any];
+    }
 
-    config.select.push("store_id");
-
-    config.relations = config.relations ?? [];
-    config.relations.push("children", "parent", "store");
-
-    return await super.listAndCount(selector, config);
+    return await super.listAndCount(selector, nextConfig);
   }
 
   async createShipment(

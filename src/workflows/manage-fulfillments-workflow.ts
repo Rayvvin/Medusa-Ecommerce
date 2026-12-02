@@ -72,7 +72,10 @@ async function getSupabaseFromContainerOrEnv(
   }
 
   const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_ANON_KEY;
+  const key =
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.STORAGE_SERVICE_KEY ||
+    process.env.SUPABASE_ANON_KEY;
   if (!url || !key) {
     throw new Error(
       "Supabase client not registered in container and SUPABASE_URL / SUPABASE_ANON_KEY not set"
@@ -191,8 +194,8 @@ const manageFulfillments = createStep(
 
             // link to fulfillment record
             await supabase
-              .from("fulfillments")
-              .update({ pickup_request_id: inserted.id })
+              .from("fulfillment")
+              .update({ metadata: { pickup_request_id: inserted.id } })
               .eq("id", task.fulfillment_id);
 
             eventBusService?.emit?.("fulfillment.pickup_request.created", {
@@ -366,9 +369,9 @@ const manageFulfillments = createStep(
                       .update({
                         order_ids: existingOrderIds,
                         fulfillment_ids: existingFulfillmentIds,
-                        region_id: log_region_data?.[0].region_id ?? null,
+                        region_id: (log_region_data as any)?.region_id ?? null,
                         logistics_org_id:
-                          log_region_data?.[0].logistics_org_id ?? null,
+                          (log_region_data as any)?.logistics_org_id ?? null,
                       })
                       .eq("id", existingPickup.id)
                       .select()
