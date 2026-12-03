@@ -68,7 +68,25 @@ export default function vendorWalletRoutes(adminRouter: Router) {
       }
     }
 
-    const storeId = user.store_id || user.store?.id || user.id;
+    const role = String(user.role || "").toLowerCase();
+    const meta = (user.metadata && typeof user.metadata === "object" ? user.metadata : {}) as Record<string, any>;
+    if (role === "admin" || meta.is_super_admin === true || meta.account_scope === "superadmin") {
+      res.status(403).json({
+        success: false,
+        message:
+          "Forbidden: HQ Superadmin accounts are scope-isolated from merchant wallet routes. Use /admin/superadmin/* instead.",
+      });
+      return null;
+    }
+
+    const storeId = user.store_id || user.store?.id || null;
+    if (!storeId) {
+      res.status(403).json({
+        success: false,
+        message: "Forbidden: Active UK merchant store profile is required.",
+      });
+      return null;
+    }
     return { user, storeId };
   };
 

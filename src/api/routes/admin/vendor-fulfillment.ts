@@ -70,14 +70,24 @@ export default function vendorFulfillmentRoutes(adminRouter: Router) {
         return;
       }
 
-      // Enforce strict multi-tenant store ownership
+      // Enforce strict scope separation & multi-tenant store ownership
       const isPlatformAdmin =
         String(loggedInUser.role || "").toLowerCase() === "admin" ||
-        loggedInUser.metadata?.is_super_admin === true;
+        loggedInUser.metadata?.is_super_admin === true ||
+        loggedInUser.metadata?.account_scope === "superadmin";
+      if (isPlatformAdmin) {
+        res.status(403).json({
+          success: false,
+          message:
+            "Forbidden: Superadmin HQ accounts cannot invoke merchant-scoped dispatch routes.",
+        });
+        return;
+      }
+
       const orderStoreId = (order as any).store_id || (order as any).store?.id;
       const vendorStoreId = loggedInUser.store_id || loggedInUser.store?.id;
 
-      if (!isPlatformAdmin && (!vendorStoreId || orderStoreId !== vendorStoreId)) {
+      if (!vendorStoreId || orderStoreId !== vendorStoreId) {
         res.status(403).json({
           success: false,
           message: "Forbidden: You can only dispatch orders belonging to your own shop.",

@@ -28,12 +28,17 @@ async function requireSuperAdmin(req: MedusaRequest, res: MedusaResponse): Promi
   }
 
   const role = String(user.role || "").toLowerCase();
-  const isSuperAdmin = role === "admin" || user.metadata?.is_super_admin === true;
+  const meta = user.metadata && typeof user.metadata === "object" ? user.metadata : {};
+  const isSuperAdmin =
+    role === "admin" &&
+    meta.account_scope !== "vendor" &&
+    !user.store_id;
 
   if (!isSuperAdmin) {
     res.status(403).json({
       success: false,
-      message: "Forbidden. Rayvvin HQ Superadmin privileges are required.",
+      message:
+        "Forbidden. Dedicated Rayvvin HQ Superadmin privileges are required (vendor store accounts cannot access HQ endpoints).",
     });
     return null;
   }
@@ -339,10 +344,57 @@ export default function superadminOpsRoutes(adminRouter: Router) {
 
     try {
       const manager = req.scope.resolve("manager");
-      await manager.query(
-        `UPDATE public."user" SET role = $1, updated_at = NOW() WHERE id = $2 AND deleted_at IS NULL`,
-        [role, userId]
+      const [targetUser] = await manager.query(
+        `SELECT id, email, store_id, metadata FROM public."user" WHERE id = $1 AND deleted_at IS NULL LIMIT 1`,
+        [userId]
       );
+      if (!targetUser) {
+        res.status(404).json({ success: false, message: "User not found." });
+        return;
+      }
+
+      const prevMeta =
+        targetUser.metadata && typeof targetUser.metadata === "object"
+          ? { ...targetUser.metadata }
+          : {};
+
+      if (role === "admin") {
+        // Prevent mixing an active vendor store owner with platform Superadmin privileges
+        if (targetUser.store_id) {
+          const [counts] = await manager.query(
+            `SELECT
+               (SELECT COUNT(*)::int FROM public.product WHERE store_id = $1 AND deleted_at IS NULL) AS product_count,
+               (SELECT COUNT(*)::int FROM public."order" WHERE store_id = $1) AS order_count`,
+            [targetUser.store_id]
+          );
+          if ((counts?.product_count || 0) > 0 || (counts?.order_count || 0) > 0) {
+            res.status(400).json({
+              success: false,
+              message:
+                "Scope separation policy: Cannot promote an active UK shop owner to Superadmin. Create a dedicated store-free HQ account instead.",
+            });
+            return;
+          }
+        }
+        prevMeta.is_super_admin = true;
+        prevMeta.account_scope = "superadmin";
+        await manager.query(
+          `UPDATE public."user"
+           SET role = 'admin', store_id = NULL, metadata = $1::jsonb, updated_at = NOW()
+           WHERE id = $2 AND deleted_at IS NULL`,
+          [JSON.stringify(prevMeta), userId]
+        );
+      } else {
+        delete prevMeta.is_super_admin;
+        prevMeta.account_scope = "vendor";
+        await manager.query(
+          `UPDATE public."user"
+           SET role = 'member', metadata = $1::jsonb, updated_at = NOW()
+           WHERE id = $2 AND deleted_at IS NULL`,
+          [JSON.stringify(prevMeta), userId]
+        );
+      }
+
       res.status(200).json({ success: true, message: `User role updated to ${role}.` });
     } catch (error: any) {
       res.status(400).json({ success: false, message: error?.message || "Role update failed" });
