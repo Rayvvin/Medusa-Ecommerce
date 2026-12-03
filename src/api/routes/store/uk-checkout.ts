@@ -460,10 +460,29 @@ export default function ukCheckoutRoutes(storeRouter: Router) {
       }
 
       const orderIds = orders.map((o: any) => o.id);
-      const [items, fuls] = await Promise.all([
+      const cartIds = Array.from(
+        new Set(
+          orders
+            .map((o: any) => o.cart_id || o.metadata?.cart_id)
+            .filter(Boolean) as string[]
+        )
+      );
+      const [items, cartItems, payments, fuls] = await Promise.all([
         manager.query(
-          `SELECT id, order_id, title, description, thumbnail, unit_price, quantity
+          `SELECT id, order_id, cart_id, title, description, thumbnail, unit_price, quantity
            FROM public.line_item WHERE order_id = ANY($1::text[])`,
+          [orderIds]
+        ),
+        cartIds.length > 0
+          ? manager.query(
+              `SELECT id, order_id, cart_id, title, description, thumbnail, unit_price, quantity
+               FROM public.line_item WHERE cart_id = ANY($1::text[])`,
+              [cartIds]
+            )
+          : Promise.resolve([]),
+        manager.query(
+          `SELECT id, order_id, cart_id, provider_id, amount, currency_code, data
+           FROM public.payment WHERE order_id = ANY($1::text[])`,
           [orderIds]
         ),
         manager.query(
@@ -477,23 +496,253 @@ export default function ukCheckoutRoutes(storeRouter: Router) {
       ]);
 
       const enriched = orders.map((o: any) => {
-        const lineItems = (items || []).filter((li: any) => li.order_id === o.id);
+        const meta = o.metadata && typeof o.metadata === "object" ? o.metadata : {};
+        const cid = o.cart_id || meta.cart_id || null;
+        const directItems = (items || []).filter((li: any) => li.order_id === o.id);
+        const fallbackItems = cid ? (cartItems || []).filter((li: any) => li.cart_id === cid) : [];
+        const lineItems = directItems.length > 0 ? directItems : fallbackItems;
+        const pay = (payments || []).find((p: any) => p.order_id === o.id);
         const shipments = (fuls || []).filter((f: any) => f.order_id === o.id);
         const computedTotal = lineItems.reduce(
           (s: number, li: any) => s + Number(li.unit_price || 0) * Number(li.quantity || 1),
           0
         );
+        const metaGbpPence =
+          meta.total_pence != null
+            ? Number(meta.total_pence)
+            : meta.amount_gbp != null
+            ? Math.round(Number(meta.amount_gbp) * 100)
+            : meta.amount_usd != null
+            ? Math.round((Number(meta.amount_usd) / 1.3) * 100)
+            : 0;
+        const resolvedTotal =
+          pay && Number(pay.amount || 0) > 0
+            ? Math.round(Number(pay.amount))
+            : computedTotal > 0
+            ? computedTotal
+            : metaGbpPence;
+
         return {
           ...o,
           items: lineItems,
           shipments,
-          total_pence: Number(o.metadata?.total_pence ?? computedTotal),
+          payment_provider: pay?.provider_id || (meta.simulation_source === "payhelp" ? "payhelp" : meta.tx_hash ? "coinpayments" : "uk_checkout"),
+          tx_hash: meta.tx_hash || pay?.data?.tx_hash || pay?.data?.cp_invoice_id || null,
+          total_pence: resolvedTotal,
         };
       });
 
       res.status(200).json({ success: true, orders: enriched });
     } catch (error: any) {
       res.status(500).json({ success: false, message: error?.message || "Failed to fetch orders" });
+    }
+  });
+
+  /**
+   * POST /store/uk-checkout/crypto-session
+   * Creates a real Medusa cart + CoinPayments payment session and returns the
+   * deposit address, exact crypto amount, and scannable QR code for USDT/USDC/BTC/ETH.
+   */
+  router.post("/crypto-session", async (req: MedusaRequest, res: MedusaResponse) => {
+    const b = req.body || {};
+    const email = String(b.email || "").trim().toLowerCase();
+    const firstName = String(b.firstName || b.first_name || "").trim().slice(0, 80);
+    const lastName = String(b.lastName || b.last_name || "").trim().slice(0, 80);
+    const phone = String(b.phone || "").trim().slice(0, 40);
+    const address1 = String(b.address1 || b.address_1 || "").trim().slice(0, 160);
+    const address2 = String(b.address2 || b.address_2 || "").trim().slice(0, 160);
+    const city = String(b.city || "").trim().slice(0, 80);
+    const county = String(b.county || b.province || "").trim().slice(0, 80);
+    const postcode = formatUkPostcode(b.postcode || b.postal_code || "");
+    const coin = String(b.currency || b.coin || "USDT.BEP20").trim();
+    const rawItems = Array.isArray(b.items) ? b.items : [];
+
+    if (!email || !email.includes("@")) {
+      res.status(400).json({ success: false, message: "A valid UK shopper email is required." });
+      return;
+    }
+    if (!firstName || !address1 || !city || postcode.length < 4) {
+      res.status(400).json({
+        success: false,
+        message: "Complete your recipient name, UK street address, city, and postcode first.",
+      });
+      return;
+    }
+    if (!rawItems.length) {
+      res.status(400).json({ success: false, message: "Your basket is empty." });
+      return;
+    }
+
+    try {
+      const cartService = req.scope.resolve("cartService");
+      const lineItemService = req.scope.resolve("lineItemService");
+      const regionService = req.scope.resolve("regionService");
+
+      // Resolve UK GBP region
+      let regionId = UK_REGION_ID;
+      try {
+        const regions = await regionService.list({});
+        const ukReg =
+          regions.find((r: any) => String(r.currency_code || "").toLowerCase() === "gbp") ||
+          regions[0];
+        if (ukReg?.id) regionId = ukReg.id;
+      } catch (_) {}
+
+      const cart = await cartService.create({
+        region_id: regionId,
+        email,
+        sales_channel_id: DEFAULT_SALES_CHANNEL_ID,
+      });
+
+      for (const it of rawItems.slice(0, 40)) {
+        const vid = String(it?.variant_id || "").trim();
+        const qty = Math.min(99, Math.max(1, Math.floor(Number(it?.quantity || 1))));
+        if (!vid) continue;
+        const lineItem = await lineItemService.generate(vid, regionId, qty);
+        await cartService.addLineItem(cart.id, lineItem);
+      }
+
+      const ukAddress = {
+        first_name: firstName,
+        last_name: lastName || "Shopper",
+        address_1: address1,
+        address_2: address2 || undefined,
+        city,
+        province: county || undefined,
+        postal_code: postcode,
+        country_code: "gb",
+        phone: phone || undefined,
+      };
+
+      await cartService.update(cart.id, {
+        email,
+        shipping_address: ukAddress,
+        billing_address: ukAddress,
+      });
+
+      // Attach payment sessions & activate CoinPayments
+      await cartService.setPaymentSessions(cart.id);
+      await cartService.setPaymentSession(cart.id, "coinpayments");
+
+      // Fetch live deposit address + amount via internal CoinPayments route logic
+      const refreshedCart = await cartService.retrieve(cart.id, {
+        relations: ["payment_sessions", "items"],
+      });
+      const cpSession = refreshedCart.payment_sessions?.find(
+        (ps: any) => ps.provider_id === "coinpayments"
+      );
+      const invoiceId = cpSession?.data?.id;
+      if (!cpSession || !invoiceId) {
+        res.status(503).json({
+          success: false,
+          message:
+            "CoinPayments crypto gateway is currently unavailable on this region. Please use UK Card / Bank Checkout.",
+        });
+        return;
+      }
+
+      const https = require("https");
+      const paymentDetails: any = await new Promise((resolve, reject) => {
+        if (String(invoiceId).startsWith("mock_cp_inv_")) {
+          const mockAddr = "0xMockDepositAddressForTestingOnly123456789";
+          const totalGbp =
+            (refreshedCart.items || []).reduce(
+              (s: number, li: any) => s + Number(li.unit_price || 0) * Number(li.quantity || 1),
+              0
+            ) / 100;
+          const approxUsd = Math.max(1, Number((totalGbp * 1.3).toFixed(2)));
+          resolve({
+            payAddress: mockAddr,
+            payAmount: approxUsd.toFixed(2),
+            qrCode: `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(mockAddr)}`,
+          });
+          return;
+        }
+        const url = `https://a-api.coinpayments.net/api/v1/invoices/${invoiceId}/payment-currencies/${encodeURIComponent(coin)}`;
+        https
+          .get(url, (apiRes: any) => {
+            let raw = "";
+            apiRes.on("data", (c: any) => (raw += c));
+            apiRes.on("end", () => {
+              try {
+                const parsed = JSON.parse(raw);
+                if (apiRes.statusCode >= 200 && apiRes.statusCode < 300) {
+                  const addr = parsed.addresses?.address || parsed.payAddress || parsed.address;
+                  const amt = parsed.amount?.displayValue || parsed.payAmount || parsed.amount;
+                  resolve({
+                    ...parsed,
+                    payAddress: addr,
+                    payAmount: amt,
+                    qrCode: `https://api.qrserver.com/v1/create-qr-code/?size=220x220&data=${encodeURIComponent(addr || "")}`,
+                  });
+                } else {
+                  reject(new Error(`CoinPayments HTTP ${apiRes.statusCode}`));
+                }
+              } catch (err) {
+                reject(err);
+              }
+            });
+          })
+          .on("error", reject);
+      });
+
+      const updatedData = {
+        ...cpSession.data,
+        selected_coin: coin,
+        payment_details: paymentDetails,
+      };
+      await cartService.updatePaymentSession(cart.id, updatedData);
+
+      res.status(200).json({
+        success: true,
+        cart_id: cart.id,
+        invoice_id: invoiceId,
+        invoice_url: cpSession.data?.invoice_url || null,
+        currency: coin,
+        pay_address: paymentDetails.payAddress,
+        pay_amount: paymentDetails.payAmount,
+        qr_code: paymentDetails.qrCode,
+      });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        message: error?.message || "Failed to initialize CoinPayments crypto session.",
+      });
+    }
+  });
+
+  /**
+   * GET /store/uk-checkout/crypto-status/:cartId
+   * Polls whether a CoinPayments / PayHelp webhook has finalized the Medusa order.
+   */
+  router.get("/crypto-status/:cartId", async (req: MedusaRequest, res: MedusaResponse) => {
+    const cartId = String(req.params.cartId || "").trim();
+    if (!cartId) {
+      res.status(400).json({ confirmed: false });
+      return;
+    }
+    try {
+      const manager = req.scope.resolve("manager");
+      const rows = await manager.query(
+        `SELECT id, display_id, status, payment_status
+         FROM public."order"
+         WHERE cart_id = $1 OR metadata->>'cart_id' = $1
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [cartId]
+      );
+      if (rows?.length > 0) {
+        res.status(200).json({
+          confirmed: true,
+          order_id: rows[0].id,
+          display_id: rows[0].display_id,
+          payment_status: rows[0].payment_status,
+        });
+        return;
+      }
+      res.status(200).json({ confirmed: false });
+    } catch (error: any) {
+      res.status(500).json({ confirmed: false, message: error?.message || "Status check failed" });
     }
   });
 
